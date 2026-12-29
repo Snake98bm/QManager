@@ -855,10 +855,10 @@ mpdn_get_ippt_mac() {
 # released first. A bare release followed by a reboot bricks the modem until
 # firmware reflash, so everything is read and built BEFORE the release, and
 # nothing is sent if a needed value is missing.
-# If the new rule is refused: old rule back, then the plain default rule.
-# Returns 0 if the modem accepted the new rule, 1 otherwise.
+# The new rule is tried twice, then the old rule, then the plain default rule.
+# Returns 0 if rule 0 reads back as the new rule, 1 otherwise.
 mpdn_set_rule0() {
-    local old tail mac rule now
+    local old tail mac rule now resp n replies
     if ! old=$(mpdn_read_rule0); then
         qlog_error "MPDN rule 0 could not be read, leaving it unchanged" 2>/dev/null
         return 1
@@ -881,16 +881,25 @@ mpdn_set_rule0() {
     [ "${old%%,*}" = "0" ] && old="1,0,0,1"    # rule 0 was empty
 
     # !!! DO NOT INSERT ANYTHING BETWEEN THE RELEASE AND THE FIRST RE-SET !!!
-    qcmd 'AT+QMAP="MPDN_rule",0' >/dev/null 2>&1
-    for rule in "$1,$tail" "$old" "1,0,0,1"; do
-        case "$(qcmd "AT+QMAP=\"MPDN_rule\",0,$rule" 2>/dev/null)" in
+    # Replies are collected and logged only once a rule is set.
+    replies="release: $(qcmd 'AT+QMAP="MPDN_rule",0' 2>&1)"
+    n=0
+    for rule in "$1,$tail" "$1,$tail" "$old" "1,0,0,1"; do
+        n=$((n + 1))
+        resp=$(qcmd "AT+QMAP=\"MPDN_rule\",0,$rule" 2>&1)
+        replies="$replies | try $n, PDP ${rule%%,*}: $resp"
+        case "$resp" in
             *OK*) break ;;
         esac
     done
-    [ "$rule" = "$1,$tail" ] && return 0
 
     now=$(mpdn_read_rule0)
+    replies=$(printf '%s' "$replies" | tr -s '\r\n' '  ' | sed -E 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<MAC>/g')
+    qlog_info "MPDN rule 0 replies: $replies" 2>/dev/null
+
+    # The rule that is there now decides, in case an accepted set timed out.
     case "$now" in
+        "$1,$(printf '%s' "$tail" | cut -d, -f1-3)"*) return 0 ;;
         ""|0,*) qlog_error "MPDN RULE 0 IS EMPTY OR UNREADABLE. DO NOT REBOOT: set it with AT+QMAP=\"MPDN_rule\",0,1,0,0,1 first" 2>/dev/null ;;
         *) qlog_error "MPDN rule for PDP $1 refused, rule 0 is now PDP ${now%%,*}" 2>/dev/null ;;
     esac
