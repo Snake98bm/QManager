@@ -784,8 +784,8 @@ mpdn_set_rule0() {
 
     # <vlan>,<ippt_mode>,<auto>[,"<info>"]
     tail="${old#*,}"
-    case "$tail" in
-        *,0,*) tail="0,0,1" ;;       # no passthrough
+    case "$(printf '%s' "$tail" | cut -d, -f2):$tail" in
+        0:*) tail="0,0,1" ;;         # no passthrough
         *,*,*,\"?*\") ;;             # passthrough, target reported
         *)
             if ! mac=$(mpdn_get_ippt_mac); then
