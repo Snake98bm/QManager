@@ -730,40 +730,88 @@ usb_mode_supports_mpdn() {
     esac
 }
 
-# mpdn_set_rule0 <pdp>
-# Points MPDN rule 0 at PDP context <pdp>, keeping the VLAN and IP Passthrough
-# fields (mode and target MAC) of the rule that is there now.
-# The modem can refuse a new rule 0 while one is set, so the old rule is
-# released first. Everything is read and built BEFORE the release: a bare
-# release followed by a reboot bricks the modem until firmware reflash.
-# If the new rule is refused, the old rule is put back at once.
-# Returns 0 if the modem accepted the new rule, 1 otherwise.
-mpdn_set_rule0() {
-    local raw old tail resp
+# mpdn_read_rule0
+# Echoes rule 0 as reported: <pdp>,<vlan>,<ippt_mode>,<auto>[,"<info>"]
+# Returns 1 if the modem did not answer with a rule 0 line.
+mpdn_read_rule0() {
+    local raw line
     raw=$(qcmd 'AT+QMAP="MPDN_rule"' 2>/dev/null)
     case "$raw" in
         *OK*) ;;
-        *) qlog_error "MPDN rule 0 could not be read, leaving it unchanged" 2>/dev/null; return 1 ;;
+        *) return 1 ;;
     esac
-    # +QMAP: "MPDN_rule",0,<pdp>,<vlan>,<ippt_mode>,<auto>[,"<mac>"]
-    old=$(printf '%s\n' "$raw" | tr -d '\r' | sed -n 's/^+QMAP: *"MPDN_rule",0,//Ip' | head -1)
-    tail="0,0,1"
-    case "$old" in
-        *,*,[1-4],*) tail="${old#*,}" ;;
+    line=$(printf '%s\n' "$raw" | tr -d '\r ' | sed -n 's/^+QMAP:"MPDN_rule",0,//Ip' | head -1)
+    case "$line" in
+        [0-9]*,[0-9]*,[0-9]*,[0-9]*) printf '%s' "$line" ;;
+        *) return 1 ;;
     esac
-    case "$old" in
-        [1-9]*,*,*,*) ;;
-        *) old="1,0,0,1" ;;   # empty rule 0: fall back to the default rule
-    esac
+}
 
-    # !!! DO NOT INSERT ANYTHING BETWEEN THE RELEASE AND THE RE-SET !!!
-    qcmd 'AT+QMAP="MPDN_rule",0' >/dev/null 2>&1
-    resp=$(qcmd "AT+QMAP=\"MPDN_rule\",0,$1,$tail" 2>/dev/null)
-    case "$resp" in
-        *OK*) return 0 ;;
+# mpdn_get_ippt_mac
+# Echoes the saved IP Passthrough target MAC, or returns 1 if there is none.
+# Needed because some firmware leaves the MAC out of the MPDN_rule reply.
+# Order: the modem's own LAN config, then the IP Passthrough page's config.
+mpdn_get_ippt_mac() {
+    local mac
+    for mac in \
+        "$(uci -q show qcmap_lan 2>/dev/null | sed -n "s/^[^=]*\.ippt_mac_addr='\{0,1\}\([^']*\)'\{0,1\}\$/\1/p" | head -1)" \
+        "$(jq -r '.mac // empty' /etc/qmanager/ippt_config.json 2>/dev/null)"
+    do
+        [ "$mac" = "00:00:00:00:00:00" ] && continue
+        if printf '%s\n' "$mac" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+            printf '%s' "$mac"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# mpdn_set_rule0 <pdp>
+# Points MPDN rule 0 at PDP context <pdp> and keeps its VLAN and IP Passthrough
+# settings (mode and target MAC).
+# The modem can refuse a new rule 0 while one is set, so the old rule is
+# released first. A bare release followed by a reboot bricks the modem until
+# firmware reflash, so everything is read and built BEFORE the release, and
+# nothing is sent if a needed value is missing.
+# If the new rule is refused: old rule back, then the plain default rule.
+# Returns 0 if the modem accepted the new rule, 1 otherwise.
+mpdn_set_rule0() {
+    local old tail mac rule now
+    if ! old=$(mpdn_read_rule0); then
+        qlog_error "MPDN rule 0 could not be read, leaving it unchanged" 2>/dev/null
+        return 1
+    fi
+
+    # <vlan>,<ippt_mode>,<auto>[,"<info>"]
+    tail="${old#*,}"
+    case "$tail" in
+        *,0,*) tail="0,0,1" ;;       # no passthrough
+        *,*,*,\"?*\") ;;             # passthrough, target reported
+        *)
+            if ! mac=$(mpdn_get_ippt_mac); then
+                qlog_error "IP Passthrough is on but its target MAC is unknown, leaving MPDN rule 0 unchanged" 2>/dev/null
+                return 1
+            fi
+            tail="$(printf '%s' "$tail" | cut -d, -f1-3),\"$mac\""
+            ;;
     esac
-    qcmd "AT+QMAP=\"MPDN_rule\",0,$old" >/dev/null 2>&1
-    qlog_error "MPDN rule for PDP $1 refused, previous rule restored" 2>/dev/null
+    old="${old%%,*},$tail"
+    [ "${old%%,*}" = "0" ] && old="1,0,0,1"    # rule 0 was empty
+
+    # !!! DO NOT INSERT ANYTHING BETWEEN THE RELEASE AND THE FIRST RE-SET !!!
+    qcmd 'AT+QMAP="MPDN_rule",0' >/dev/null 2>&1
+    for rule in "$1,$tail" "$old" "1,0,0,1"; do
+        case "$(qcmd "AT+QMAP=\"MPDN_rule\",0,$rule" 2>/dev/null)" in
+            *OK*) break ;;
+        esac
+    done
+    [ "$rule" = "$1,$tail" ] && return 0
+
+    now=$(mpdn_read_rule0)
+    case "$now" in
+        ""|0,*) qlog_error "MPDN RULE 0 IS EMPTY OR UNREADABLE. DO NOT REBOOT: set it with AT+QMAP=\"MPDN_rule\",0,1,0,0,1 first" 2>/dev/null ;;
+        *) qlog_error "MPDN rule for PDP $1 refused, rule 0 is now PDP ${now%%,*}" 2>/dev/null ;;
+    esac
     return 1
 }
 
