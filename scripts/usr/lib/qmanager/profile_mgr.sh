@@ -730,6 +730,43 @@ usb_mode_supports_mpdn() {
     esac
 }
 
+# mpdn_set_rule0 <pdp>
+# Points MPDN rule 0 at PDP context <pdp>, keeping the VLAN and IP Passthrough
+# fields (mode and target MAC) of the rule that is there now.
+# The modem can refuse a new rule 0 while one is set, so the old rule is
+# released first. Everything is read and built BEFORE the release: a bare
+# release followed by a reboot bricks the modem until firmware reflash.
+# If the new rule is refused, the old rule is put back at once.
+# Returns 0 if the modem accepted the new rule, 1 otherwise.
+mpdn_set_rule0() {
+    local raw old tail resp
+    raw=$(qcmd 'AT+QMAP="MPDN_rule"' 2>/dev/null)
+    case "$raw" in
+        *OK*) ;;
+        *) qlog_error "MPDN rule 0 could not be read, leaving it unchanged" 2>/dev/null; return 1 ;;
+    esac
+    # +QMAP: "MPDN_rule",0,<pdp>,<vlan>,<ippt_mode>,<auto>[,"<mac>"]
+    old=$(printf '%s\n' "$raw" | tr -d '\r' | sed -n 's/^+QMAP: *"MPDN_rule",0,//Ip' | head -1)
+    tail="0,0,1"
+    case "$old" in
+        *,*,[1-4],*) tail="${old#*,}" ;;
+    esac
+    case "$old" in
+        [1-9]*,*,*,*) ;;
+        *) old="1,0,0,1" ;;   # empty rule 0: fall back to the default rule
+    esac
+
+    # !!! DO NOT INSERT ANYTHING BETWEEN THE RELEASE AND THE RE-SET !!!
+    qcmd 'AT+QMAP="MPDN_rule",0' >/dev/null 2>&1
+    resp=$(qcmd "AT+QMAP=\"MPDN_rule\",0,$1,$tail" 2>/dev/null)
+    case "$resp" in
+        *OK*) return 0 ;;
+    esac
+    qcmd "AT+QMAP=\"MPDN_rule\",0,$old" >/dev/null 2>&1
+    qlog_error "MPDN rule for PDP $1 refused, previous rule restored" 2>/dev/null
+    return 1
+}
+
 # mpdn_apply_verizon
 # Configures MPDN rule 0 to route through PDP context 3 (Verizon requirement).
 # Idempotent: skips if already on PDP 3.
@@ -744,7 +781,7 @@ mpdn_apply_verizon() {
     fi
 
     qlog_info "Applying Verizon MPDN rule: PDP context 3" 2>/dev/null
-    qcmd 'AT+QMAP="mpdn_rule",0,3,0,0,1' >/dev/null 2>&1
+    mpdn_set_rule0 3 || return 1
 
     sleep 1
 
@@ -761,19 +798,12 @@ mpdn_apply_verizon() {
 
 # mpdn_revert_to_default
 # Reverts MPDN rule 0 back to PDP context 1 (modem default).
-# IMPORTANT: release and re-set are issued back-to-back with NO sleep between
-# them. The modem must never be left in a bare-released state — doing so
-# requires a firmware re-flash to recover.
-# Returns 0 on success, 1 if verification fails (but the release+re-set pair
-# is always sent regardless of the verification outcome).
+# IP Passthrough, if configured, is kept (see mpdn_set_rule0).
+# Returns 0 on success, 1 if the rule was refused or verification fails.
 mpdn_revert_to_default() {
     qlog_info "Reverting MPDN rule to PDP context 1 (default)" 2>/dev/null
 
-    # Release then immediately re-pin — NO sleep between (firmware quirk).
-    qcmd 'AT+QMAP="mpdn_rule",0' >/dev/null 2>&1
-    # !!! DO NOT INSERT ANYTHING BETWEEN THESE TWO LINES !!!
-    # A bare release followed by reboot bricks the modem until firmware reflash.
-    qcmd 'AT+QMAP="mpdn_rule",0,1,0,0,1' >/dev/null 2>&1
+    mpdn_set_rule0 1 || return 1
 
     sleep 1
 
